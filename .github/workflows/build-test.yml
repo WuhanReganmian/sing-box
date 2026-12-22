@@ -1,0 +1,59 @@
+name: MiChongs Android ARM64 eBPF + Naive
+
+on:
+  schedule:
+    # Daily at 02:17 UTC. Scheduled workflows run from the repository default branch.
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: 'Optional upstream Release tag to build (for example v1.15.0-beta.4-xiaobaf14g.3); empty means the newest Release'
+        required: false
+        type: string
+        default: ''
+      force_build:
+        description: 'Rebuild even when this upstream tag and commit already have a Release asset'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: android-arm64-ebpf-naive
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: MiChongs/sing-box
+  GO_VERSION: '1.27.5'
+  NDK_VERSION: r28c
+  BUILD_TAGS: with_ebpf,with_naive_outbound
+
+jobs:
+  check-upstream:
+    name: Check upstream Release
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.resolve.outputs.should_build }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      source_url: ${{ steps.resolve.outputs.source_url }}
+      source_sha: ${{ steps.resolve.outputs.source_sha }}
+      asset_name: ${{ steps.resolve.outputs.asset_name }}
+    steps:
+      - name: Resolve upstream Release and compare with this repository
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPOSITORY: ${{ github.repository }}
+          INPUT_SOURCE_TAG: ${{ inputs.source_tag }}
+          FORCE_BUILD: ${{ inputs.force_build }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_SOURCE_TAG}" ]]; then
+            TAG="${INPUT_SOURCE_TAG#v}"
+            TAG="v${TAG}"
