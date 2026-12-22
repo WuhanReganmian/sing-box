@@ -28,7 +28,10 @@ env:
   UPSTREAM_REPOSITORY: MiChongs/sing-box
   GO_VERSION: '1.27.5'
   NDK_VERSION: r28c
-  BUILD_TAGS: with_ebpf,with_naive_outbound
+  # Full tag list for the mcnaive (Android arm64) build. with_utls, with_xhttp
+  # and with_tailscale are intentionally omitted: this config
+  # does not use them and they only grow the static binary's resident code.
+  BUILD_TAGS: with_quic,with_clash_api,badlinkname,tfogo_checklinkname0,with_ebpf,with_naive_outbound
   GH_REPOSITORY: ${{ github.repository }}
 
 jobs:
@@ -178,6 +181,18 @@ jobs:
           go mod download github.com/MiChongs/cronet-go/lib/android_arm64@${CRONET_GO_LIB_VERSION}
           grep 'cronet-go/lib/android_arm64' go.mod
 
+      - name: Trim unused feature build tags
+        working-directory: upstream-src
+        run: |
+          set -euo pipefail
+          # build_libbox reads DEFAULT_BUILD_TAGS_OTHERS and then hard-codes
+          # with_xhttp. Clear both sources so only BUILD_TAGS is used.
+          : > release/DEFAULT_BUILD_TAGS_OTHERS
+          grep -qF 'tags = append(tags, "with_xhttp")' cmd/internal/build_libbox/main.go
+          sed -i '/tags = append(tags, "with_xhttp")/d' cmd/internal/build_libbox/main.go
+          ! grep -qF 'tags = append(tags, "with_xhttp")' cmd/internal/build_libbox/main.go
+          echo "Trimmed default build tags; BUILD_TAGS=${BUILD_TAGS}"
+
       # r28+ (LLVM 19+) is required by libcronet.a (R_AARCH64_AUTH_ABS64).
       # Prefer the runner's preinstalled NDK; downloading it is about 1 GB.
       - name: Locate preinstalled NDK (r28+)
@@ -239,6 +254,11 @@ jobs:
           grep -q 'GOARCH=arm64' "$RUNNER_TEMP/buildinfo.txt"
           grep -q 'with_ebpf' "$RUNNER_TEMP/buildinfo.txt"
           grep -q 'with_naive_outbound' "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'with_quic' "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'with_clash_api' "$RUNNER_TEMP/buildinfo.txt"
+          ! grep -q 'with_utls' "$RUNNER_TEMP/buildinfo.txt"
+          ! grep -q 'with_xhttp' "$RUNNER_TEMP/buildinfo.txt"
+          ! grep -q 'with_tailscale' "$RUNNER_TEMP/buildinfo.txt"
 
           STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" --strip-all "$BIN"
