@@ -137,6 +137,27 @@ jobs:
           tar -xzf upstream-src.tar.gz -C upstream-src --strip-components=1
           test -f upstream-src/go.mod
 
+      # The cronet-go root module pinned by sing-box's go.mod (dev-beta4-ptls)
+      # contains only include/dummy.go; the Chromium-generated C headers live in
+      # the generated go_dev branch. At this commit its root Go sources are
+      # identical to dev-beta4-ptls, and its android_arm64 lib reports
+      # 154.0.8037.49, matching the lib module pinned by go.mod.
+      # Update this SHA when upstream changes the cronet-go replacement.
+      - name: Fetch cronet-go C headers
+        env:
+          CRONET_GO_REPOSITORY: MiChongs/cronet-go
+          CRONET_GO_HEADERS_REF: 37507042b8564b7e626315f02828bcb09880c634
+        run: |
+          set -euo pipefail
+          mkdir -p cronet-headers
+          for f in cronet_c.h cronet.idl_c.h cronet_export.h bidirectional_stream_c.h; do
+            curl --fail --location --retry 5 --retry-delay 2 \
+              "https://raw.githubusercontent.com/${CRONET_GO_REPOSITORY}/${CRONET_GO_HEADERS_REF}/include/${f}" \
+              -o "cronet-headers/${f}"
+          done
+          test -s cronet-headers/cronet_c.h
+          ls -lh cronet-headers
+
       - name: Setup Go
         uses: actions/setup-go@v6
         with:
@@ -186,6 +207,8 @@ jobs:
 
       - name: Build Android arm64 eBPF + naive
         working-directory: upstream-src
+        env:
+          CGO_CFLAGS: -I${{ github.workspace }}/cronet-headers
         run: |
           set -euo pipefail
           go run ./cmd/internal/build_libbox -target android-bin -platform android/arm64 \
