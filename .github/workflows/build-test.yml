@@ -12,7 +12,7 @@ on:
         type: string
         default: ''
       force_build:
-        description: 'Rebuild even when this upstream tag and commit already have a Release asset'
+        description: 'Rebuild even when this upstream tag already has a Release asset'
         required: false
         type: boolean
         default: false
@@ -29,6 +29,7 @@ env:
   GO_VERSION: '1.27.5'
   NDK_VERSION: r28c
   BUILD_TAGS: with_ebpf,with_naive_outbound
+  GH_REPOSITORY: ${{ github.repository }}
 
 jobs:
   check-upstream:
@@ -47,13 +48,209 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPOSITORY: ${{ github.repository }}
           INPUT_SOURCE_TAG: ${{ inputs.source_tag }}
           FORCE_BUILD: ${{ inputs.force_build }}
         shell: bash
         run: |
           set -euo pipefail
 
-          if [[ -n "${INPUT_SOURCE_TAG}" ]]; then
+          if [[ -n "${INPUT_SOURCE_TAG:-}" ]]; then
             TAG="${INPUT_SOURCE_TAG#v}"
             TAG="v${TAG}"
+            if ! gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${TAG}" > "$RUNNER_TEMP/upstream-release.json" 2> "$RUNNER_TEMP/gh.err"; then
+              echo "::error::Upstream release ${TAG} was not found: $(cat "$RUNNER_TEMP/gh.err")"
+              exit 1
+            fi
+          else
+            gh api "repos/${UPSTREAM_REPOSITORY}/releases?per_page=30" > "$RUNNER_TEMP/upstream-releases.json"
+            TAG="$(jq -r '
+              [ .[] | select(.draft == false and (.tag_name | startswith("v"))) ]
+              | sort_by(.published_at)
+              | last
+              | .tag_name
+            ' < "$RUNNER_TEMP/upstream-releases.json")"
+            if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
+              echo "::error::No published upstream Release was found"
+              exit 1
+            fi
+            gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${TAG}" > "$RUNNER_TEMP/upstream-release.json"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "::error::Unexpected upstream release tag: ${TAG}"
+            exit 1
+          fi
+
+          PRERELEASE="$(jq -r '.prerelease' < "$RUNNER_TEMP/upstream-release.json")"
+          SOURCE_SHA="$(gh api "repos/${UPSTREAM_REPOSITORY}/commits/${TAG}" --jq .sha)"
+          VERSION="${TAG#v}"
+          ASSET_NAME="sing-box-${VERSION}-android-arm64-v8a-ebpf-naive.tar.gz"
+          SOURCE_URL="https://github.com/${UPSTREAM_REPOSITORY}/archive/${SOURCE_SHA}.tar.gz"
+
+          EXISTING_ASSETS_FILE="$RUNNER_TEMP/existing-assets.txt"
+          gh api "repos/${GH_REPOSITORY}/releases/tags/${TAG}" --jq '.assets[].name' \
+            > "$EXISTING_ASSETS_FILE" 2>/dev/null || : > "$EXISTING_ASSETS_FILE"
+          ASSET_EXISTS=false
+          if grep -qxF -- "${ASSET_NAME}" "$EXISTING_ASSETS_FILE"; then
+            ASSET_EXISTS=true
+          fi
+
+          SHOULD_BUILD=true
+          if [[ "${ASSET_EXISTS}" == "true" && "${FORCE_BUILD:-false}" != "true" ]]; then
+            SHOULD_BUILD=false
+          fi
+
+          echo "Release ${TAG}: sha=${SOURCE_SHA}, prerelease=${PRERELEASE}, asset_exists=${ASSET_EXISTS}, should_build=${SHOULD_BUILD}"
+          {
+            echo "should_build=${SHOULD_BUILD}"
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "source_url=${SOURCE_URL}"
+            echo "source_sha=${SOURCE_SHA}"
+            echo "asset_name=${ASSET_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-release:
+    name: Build and release Android arm64 eBPF + naive
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.check-upstream.outputs.tag }}
+      VERSION: ${{ needs.check-upstream.outputs.version }}
+      PRERELEASE: ${{ needs.check-upstream.outputs.prerelease }}
+      SOURCE_SHA: ${{ needs.check-upstream.outputs.source_sha }}
+      SOURCE_URL: ${{ needs.check-upstream.outputs.source_url }}
+      ASSET_NAME: ${{ needs.check-upstream.outputs.asset_name }}
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+
+      - name: Download upstream source
+        run: |
+          set -euo pipefail
+          mkdir -p upstream-src
+          curl --fail --location --retry 5 --retry-delay 2 "$SOURCE_URL" -o upstream-src.tar.gz
+          tar -xzf upstream-src.tar.gz -C upstream-src --strip-components=1
+          test -f upstream-src/go.mod
+
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      # r28+ (LLVM 19+) is required by libcronet.a (R_AARCH64_AUTH_ABS64).
+      # Prefer the runner's preinstalled NDK; downloading it is about 1 GB.
+      - name: Locate preinstalled NDK (r28+)
+        id: ndk_local
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK=""
+          for dir in $(ls -d "$SDK"/ndk/*/ 2>/dev/null | sort -V -r); do
+            dir="${dir%/}"
+            major=$(basename "$dir" | cut -d. -f1)
+            if [[ "$major" =~ ^[0-9]+$ ]] && [ "$major" -ge 28 ] && \
+               [ -x "$dir/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" ]; then
+              NDK="$dir"
+              break
+            fi
+          done
+          echo "path=$NDK" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Setup NDK (download fallback)
+        id: ndk_download
+        if: steps.ndk_local.outputs.path == ''
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: ${{ env.NDK_VERSION }}
+
+      - name: Verify NDK toolchain
+        env:
+          NDK_PATH: ${{ steps.ndk_local.outputs.path || steps.ndk_download.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          NDK_BIN="$NDK_PATH/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ndk-path=$NDK_PATH"
+          "$NDK_BIN/aarch64-linux-android24-clang" --version || {
+            echo "::error::NDK clang wrapper cannot resolve its target clang binary"
+            cat "$NDK_BIN/aarch64-linux-android24-clang"
+            readlink -f "$NDK_BIN/clang" || echo "clang missing"
+            exit 1
+          }
+          echo "ANDROID_NDK_HOME=$NDK_PATH" >> "$GITHUB_ENV"
+
+      - name: Build Android arm64 eBPF + naive
+        working-directory: upstream-src
+        run: |
+          set -euo pipefail
+          go run ./cmd/internal/build_libbox -target android-bin -platform android/arm64 \
+            -version "${VERSION}" -tags "${BUILD_TAGS}"
+
+          BIN=sing-box-android-arm64-v8a
+          test -f "$BIN"
+          FILE_INFO="$(file "$BIN")"
+          echo "$FILE_INFO"
+          [[ "$FILE_INFO" == *'ARM aarch64'* ]]
+          go version -m "$BIN" | tee "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'GOOS=android' "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'GOARCH=arm64' "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'with_ebpf' "$RUNNER_TEMP/buildinfo.txt"
+          grep -q 'with_naive_outbound' "$RUNNER_TEMP/buildinfo.txt"
+
+          STRIP="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+          "$STRIP" --strip-all "$BIN"
+          mv "$BIN" sing-box
+          tar -czf "$RUNNER_TEMP/${ASSET_NAME}" sing-box
+          echo "ASSET_PATH=$RUNNER_TEMP/${ASSET_NAME}" >> "$GITHUB_ENV"
+          ls -lh "$RUNNER_TEMP/${ASSET_NAME}"
+
+      - name: Create upstream tag in this repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 --force \
+            "https://github.com/${UPSTREAM_REPOSITORY}.git" \
+            "refs/tags/${TAG}:refs/tags/${TAG}"
+          test "$(git rev-parse "${TAG}^{commit}")" = "$SOURCE_SHA"
+          git push --force origin "refs/tags/${TAG}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          SHA256="$(sha256sum "$ASSET_PATH" | awk '{print $1}')"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Android ARM64 (arm64-v8a) eBPF + naive build of MiChongs/sing-box.
+
+          - Upstream release: [${TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${TAG})
+          - Source commit: ${SOURCE_SHA}
+          - Build tags: ${BUILD_TAGS}
+          - Asset: \`${ASSET_NAME}\`
+          - SHA-256: \`${SHA256}\`
+
+          This release contains only the android/arm64-v8a eBPF + naive package.
+          EOF
+
+          if gh release view "$TAG" --repo "$GH_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_PATH" --repo "$GH_REPOSITORY" --clobber
+          else
+            ARGS=(--repo "$GH_REPOSITORY" --title "sing-box ${VERSION} Android arm64 eBPF + naive" --notes-file "$RUNNER_TEMP/release-notes.md" --target "$SOURCE_SHA")
+            if [ "$PRERELEASE" = "true" ]; then ARGS+=(--prerelease); fi
+            gh release create "$TAG" "$ASSET_PATH" "${ARGS[@]}"
+          fi
+
+          {
+            echo "## android/arm64-v8a eBPF + naive"
+            echo ""
+            echo "- tag: \`$TAG\`"
+            echo "- source: \`$SOURCE_SHA\`"
+            echo "- asset: \`$ASSET_NAME\`"
+            echo "- sha256: \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
