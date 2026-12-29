@@ -271,7 +271,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 --force \
+          # actions/checkout fetches one commit. A tag pointing at a new
+          # upstream commit needs full history; pushing a shallow tag fails
+          # with "shallow update not allowed".
+          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+            git fetch --no-tags --unshallow origin
+          fi
+          git fetch --no-tags --force \
             "https://github.com/${UPSTREAM_REPOSITORY}.git" \
             "refs/tags/${TAG}:refs/tags/${TAG}"
           test "$(git rev-parse "${TAG}^{commit}")" = "$SOURCE_SHA"
