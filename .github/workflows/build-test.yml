@@ -135,9 +135,7 @@ jobs:
       - name: Checkout this repository
         uses: actions/checkout@v5
         with:
-          # The tag below points at a new upstream commit. Pushing that tag
-          # requires the fork's complete history, not a shallow clone.
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Download upstream source
         run: |
@@ -275,27 +273,44 @@ jobs:
           ls -lh "$RUNNER_TEMP/${ASSET_NAME}"
 
       - name: Create upstream tag in this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          tag_step() {
-            # Checkout now uses fetch-depth: 0. Keep this fallback in case the
-            # checkout is ever changed back to a shallow fetch.
-            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-              git fetch --no-tags --unshallow origin
-            fi
-            git fetch --no-tags --force \
-              "https://github.com/${UPSTREAM_REPOSITORY}.git" \
-              "refs/tags/${TAG}:refs/tags/${TAG}"
-            test "$(git rev-parse "${TAG}^{commit}")" = "$SOURCE_SHA"
-            git push --force origin "refs/tags/${TAG}"
-          }
           tag_log="$RUNNER_TEMP/tag-step.log"
-          if tag_step >"$tag_log" 2>&1; then
-            cat "$tag_log"
-          else
-            rc=$?
-            cat "$tag_log"
+          set +e
+          (
+            set -euo pipefail
+            # Pushing the upstream history with git would also carry its
+            # workflow-file changes, which the default GITHUB_TOKEN cannot
+            # push. The upstream commit is already in this fork network, so
+            # create/update only the tag ref through the API.
+            tag_ref="refs/tags/${TAG}"
+            existing_json="$(gh api "repos/${GH_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)"
+            if [ -z "$existing_json" ]; then
+              gh api --method POST "repos/${GH_REPOSITORY}/git/refs" \
+                -f ref="$tag_ref" -f sha="$SOURCE_SHA" >/dev/null
+              echo "Created ${TAG} -> ${SOURCE_SHA}"
+            else
+              existing_sha="$(printf '%s' "$existing_json" | jq -r '.object.sha')"
+              existing_type="$(printf '%s' "$existing_json" | jq -r '.object.type')"
+              if [ "$existing_type" = "tag" ]; then
+                existing_sha="$(gh api "repos/${GH_REPOSITORY}/git/tags/${existing_sha}" --jq '.object.sha')"
+              fi
+              if [ "$existing_sha" = "$SOURCE_SHA" ]; then
+                echo "${TAG} already points to ${SOURCE_SHA}"
+              else
+                gh api --method PATCH "repos/${GH_REPOSITORY}/git/refs/tags/${TAG}" \
+                  -f sha="$SOURCE_SHA" -F force=true >/dev/null
+                echo "Updated ${TAG}: ${existing_sha} -> ${SOURCE_SHA}"
+              fi
+            fi
+          ) >"$tag_log" 2>&1
+          rc=$?
+          set -e
+          cat "$tag_log"
+          if [ "$rc" -ne 0 ]; then
             echo "::error title=Tag step failed (base64 tail)::$(tail -n 40 "$tag_log" | base64 -w0)"
             exit "$rc"
           fi
