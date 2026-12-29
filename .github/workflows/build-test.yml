@@ -16,6 +16,11 @@ on:
         required: false
         type: boolean
         default: false
+  push:
+    branches:
+      - xiaobaf14g-testing
+    paths:
+      - '.github/workflows/build-test.yml'
 
 permissions:
   contents: write
@@ -130,7 +135,9 @@ jobs:
       - name: Checkout this repository
         uses: actions/checkout@v5
         with:
-          fetch-depth: 1
+          # The tag below points at a new upstream commit. Pushing that tag
+          # requires the fork's complete history, not a shallow clone.
+          fetch-depth: 0
 
       - name: Download upstream source
         run: |
@@ -271,17 +278,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # actions/checkout fetches one commit. A tag pointing at a new
-          # upstream commit needs full history; pushing a shallow tag fails
-          # with "shallow update not allowed".
-          if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
-            git fetch --no-tags --unshallow origin
+          tag_step() {
+            # Checkout now uses fetch-depth: 0. Keep this fallback in case the
+            # checkout is ever changed back to a shallow fetch.
+            if [ "$(git rev-parse --is-shallow-repository)" = "true" ]; then
+              git fetch --no-tags --unshallow origin
+            fi
+            git fetch --no-tags --force \
+              "https://github.com/${UPSTREAM_REPOSITORY}.git" \
+              "refs/tags/${TAG}:refs/tags/${TAG}"
+            test "$(git rev-parse "${TAG}^{commit}")" = "$SOURCE_SHA"
+            git push --force origin "refs/tags/${TAG}"
+          }
+          tag_log="$RUNNER_TEMP/tag-step.log"
+          if tag_step >"$tag_log" 2>&1; then
+            cat "$tag_log"
+          else
+            rc=$?
+            cat "$tag_log"
+            echo "::error title=Tag step failed (base64 tail)::$(tail -n 40 "$tag_log" | base64 -w0)"
+            exit "$rc"
           fi
-          git fetch --no-tags --force \
-            "https://github.com/${UPSTREAM_REPOSITORY}.git" \
-            "refs/tags/${TAG}:refs/tags/${TAG}"
-          test "$(git rev-parse "${TAG}^{commit}")" = "$SOURCE_SHA"
-          git push --force origin "refs/tags/${TAG}"
 
       - name: Publish GitHub Release
         env:
