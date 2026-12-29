@@ -272,55 +272,19 @@ jobs:
           echo "ASSET_PATH=$RUNNER_TEMP/${ASSET_NAME}" >> "$GITHUB_ENV"
           ls -lh "$RUNNER_TEMP/${ASSET_NAME}"
 
-      - name: Create upstream tag in this repository
-        env:
-          GH_TOKEN: ${{ github.token }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag_log="$RUNNER_TEMP/tag-step.log"
-          set +e
-          (
-            set -euo pipefail
-            # Pushing the upstream history with git would also carry its
-            # workflow-file changes, which the default GITHUB_TOKEN cannot
-            # push. The upstream commit is already in this fork network, so
-            # create/update only the tag ref through the API.
-            tag_ref="refs/tags/${TAG}"
-            existing_json="$(gh api "repos/${GH_REPOSITORY}/git/ref/tags/${TAG}" 2>/dev/null || true)"
-            if [ -z "$existing_json" ]; then
-              gh api --method POST "repos/${GH_REPOSITORY}/git/refs" \
-                -f ref="$tag_ref" -f sha="$SOURCE_SHA" >/dev/null
-              echo "Created ${TAG} -> ${SOURCE_SHA}"
-            else
-              existing_sha="$(printf '%s' "$existing_json" | jq -r '.object.sha')"
-              existing_type="$(printf '%s' "$existing_json" | jq -r '.object.type')"
-              if [ "$existing_type" = "tag" ]; then
-                existing_sha="$(gh api "repos/${GH_REPOSITORY}/git/tags/${existing_sha}" --jq '.object.sha')"
-              fi
-              if [ "$existing_sha" = "$SOURCE_SHA" ]; then
-                echo "${TAG} already points to ${SOURCE_SHA}"
-              else
-                gh api --method PATCH "repos/${GH_REPOSITORY}/git/refs/tags/${TAG}" \
-                  -f sha="$SOURCE_SHA" -F force=true >/dev/null
-                echo "Updated ${TAG}: ${existing_sha} -> ${SOURCE_SHA}"
-              fi
-            fi
-          ) >"$tag_log" 2>&1
-          rc=$?
-          set -e
-          cat "$tag_log"
-          if [ "$rc" -ne 0 ]; then
-            echo "::error title=Tag step failed (base64 tail)::$(tail -n 40 "$tag_log" | base64 -w0)"
-            exit "$rc"
-          fi
-
+      # `gh release create --target` creates the git tag itself. Do not push
+      # upstream history from Actions: upstream commits touch workflow files,
+      # and the default GITHUB_TOKEN has no workflows permission to push them.
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
+          release_log="$RUNNER_TEMP/release-step.log"
+          exec 3>&1
+          exec > >(tee "$release_log") 2>&1
+          trap 'rc=$?; sleep 0.2; echo "::error title=Release step failed (base64 tail)::$(tail -n 40 "$release_log" | base64 -w0)" >&3; exit $rc' ERR
           SHA256="$(sha256sum "$ASSET_PATH" | awk '{print $1}')"
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Android ARM64 (arm64-v8a) eBPF + naive build of MiChongs/sing-box.
