@@ -18,7 +18,7 @@ on:
       - '.github/workflows/build-test.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: android-arm64-ebpf-naive
@@ -32,6 +32,7 @@ env:
   # and with_tailscale are intentionally omitted: this config
   # does not use them and they only grow the static binary's resident code.
   BUILD_TAGS: with_quic,with_clash_api,badlinkname,tfogo_checklinkname0,with_ebpf,with_naive_outbound
+  GH_REPOSITORY: ${{ github.repository }}
 
 jobs:
   check-upstream:
@@ -40,6 +41,7 @@ jobs:
     outputs:
       tag: ${{ steps.resolve.outputs.tag }}
       version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
       source_url: ${{ steps.resolve.outputs.source_url }}
       source_sha: ${{ steps.resolve.outputs.source_sha }}
       asset_name: ${{ steps.resolve.outputs.asset_name }}
@@ -79,6 +81,7 @@ jobs:
           fi
 
           SOURCE_SHA="$(gh api "repos/${UPSTREAM_REPOSITORY}/commits/${TAG}" --jq .sha)"
+          PRERELEASE="$(gh api "repos/${UPSTREAM_REPOSITORY}/releases/tags/${TAG}" --jq .prerelease)"
           VERSION="${TAG#v}"
           ASSET_NAME="sing-box-${VERSION}-android-arm64-v8a-ebpf-naive.tar.gz"
           SOURCE_URL="https://github.com/${UPSTREAM_REPOSITORY}/archive/${SOURCE_SHA}.tar.gz"
@@ -87,18 +90,20 @@ jobs:
           {
             echo "tag=${TAG}"
             echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
             echo "source_url=${SOURCE_URL}"
             echo "source_sha=${SOURCE_SHA}"
             echo "asset_name=${ASSET_NAME}"
           } >> "$GITHUB_OUTPUT"
 
   build-package:
-    name: Build and package Android arm64 eBPF + naive
+    name: Build and release Android arm64 eBPF + naive
     needs: check-upstream
     runs-on: ubuntu-latest
     env:
       TAG: ${{ needs.check-upstream.outputs.tag }}
       VERSION: ${{ needs.check-upstream.outputs.version }}
+      PRERELEASE: ${{ needs.check-upstream.outputs.prerelease }}
       SOURCE_SHA: ${{ needs.check-upstream.outputs.source_sha }}
       SOURCE_URL: ${{ needs.check-upstream.outputs.source_url }}
       ASSET_NAME: ${{ needs.check-upstream.outputs.asset_name }}
@@ -250,3 +255,47 @@ jobs:
           path: ${{ runner.temp }}/${{ env.ASSET_NAME }}
           if-no-files-found: error
           retention-days: 14
+
+      # No separate tag push: gh release create --target creates the tag.
+      # The target upstream commit must already be in the fork history (run
+      # "Sync fork" first when upstream publishes a new release).
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_log="$RUNNER_TEMP/release-step.log"
+          exec 3>&1
+          exec > >(tee "$release_log") 2>&1
+          trap 'rc=$?; sleep 0.2; echo "::error title=Release step failed (base64 tail)::$(tail -n 40 "$release_log" | base64 -w0)" >&3; exit $rc' ERR
+          SHA256="$(sha256sum "$ASSET_PATH" | awk '{print $1}')"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Android ARM64 (arm64-v8a) eBPF + naive build of MiChongs/sing-box.
+
+          - Upstream release: [${TAG}](https://github.com/${UPSTREAM_REPOSITORY}/releases/tag/${TAG})
+          - Source commit: ${SOURCE_SHA}
+          - Build tags: ${BUILD_TAGS}
+          - Asset: \`${ASSET_NAME}\`
+          - SHA-256: \`${SHA256}\`
+
+          This release contains only the android/arm64-v8a eBPF + naive package.
+          EOF
+
+          if gh release view "$TAG" --repo "$GH_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_PATH" --repo "$GH_REPOSITORY" --clobber
+          else
+            ARGS=(--repo "$GH_REPOSITORY" --title "sing-box ${VERSION} Android arm64 eBPF + naive" --notes-file "$RUNNER_TEMP/release-notes.md" --target "$SOURCE_SHA")
+            if [ "$PRERELEASE" = "true" ]; then ARGS+=(--prerelease); fi
+            gh release create "$TAG" "$ASSET_PATH" "${ARGS[@]}"
+          fi
+          gh release edit "$TAG" --repo "$GH_REPOSITORY" --notes-file "$RUNNER_TEMP/release-notes.md"
+
+          {
+            echo "## android/arm64-v8a eBPF + naive"
+            echo ""
+            echo "- tag: \`$TAG\`"
+            echo "- source: \`$SOURCE_SHA\`"
+            echo "- asset: \`$ASSET_NAME\`"
+            echo "- sha256: \`$SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
