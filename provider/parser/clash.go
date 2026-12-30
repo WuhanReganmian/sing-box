@@ -66,7 +66,6 @@ var clashUnsupportedTypes = map[string]string{
 	"rematch":     "rematch is a Clash routing construct",
 	"trusttunnel": "TrustTunnel is not implemented",
 	"zerotier":    "ZeroTier is not implemented",
-	"masque":      "Clash masque is Cloudflare WARP authentication, the masque-client endpoint only supports RFC 9484 with username and password",
 	"dns":         "Clash dns proxies map to the deprecated dns outbound, use a hijack-dns route rule",
 	"reject":      "Clash reject proxies map to the deprecated block outbound, use a reject route rule",
 }
@@ -129,6 +128,9 @@ func (c *ClashProxy) UnmarshalYAML(value *yaml.Node) error {
 	case "openvpn":
 		c.SingType = C.TypeOpenVPNClient
 		options = &ClashOpenVPNOption{}
+	case "masque":
+		c.SingType = C.TypeMASQUEClient
+		options = &ClashMASQUEOption{}
 	case "easytier":
 		c.SingType = C.TypeEasyTier
 		options = &ClashEasyTierOption{}
@@ -153,7 +155,7 @@ func (c *ClashProxy) UnmarshalYAML(value *yaml.Node) error {
 
 func (c *ClashProxy) isEndpoint() bool {
 	switch c.SingType {
-	case C.TypeWireGuard, C.TypeTailscale, C.TypeOpenVPNClient, C.TypeEasyTier:
+	case C.TypeWireGuard, C.TypeTailscale, C.TypeOpenVPNClient, C.TypeMASQUEClient, C.TypeEasyTier:
 		return true
 	}
 	return false
@@ -848,13 +850,13 @@ type AnyTLSOption struct {
 	DialerOptions            `yaml:",inline"`
 	ServerOptions            `yaml:",inline"`
 	TLSOptions               `yaml:",inline"`
-	Password                 string `yaml:"password"`
-	UDP                      bool   `yaml:"udp,omitempty"`
-	IdleSessionCheckInterval int    `yaml:"idle-session-check-interval,omitempty"`
-	IdleSessionTimeout       int    `yaml:"idle-session-timeout,omitempty"`
-	MinIdleSession           int    `yaml:"min-idle-session,omitempty"`
-	DisableReuse             bool   `yaml:"disable-reuse,omitempty"`
-	ClientMetadata           string `yaml:"client-metadata,omitempty"`
+	Password                 string  `yaml:"password"`
+	UDP                      bool    `yaml:"udp,omitempty"`
+	IdleSessionCheckInterval int     `yaml:"idle-session-check-interval,omitempty"`
+	IdleSessionTimeout       int     `yaml:"idle-session-timeout,omitempty"`
+	MinIdleSession           int     `yaml:"min-idle-session,omitempty"`
+	DisableReuse             bool    `yaml:"disable-reuse,omitempty"`
+	ClientMetadata           *string `yaml:"client-metadata,omitempty"`
 	clashTLSExtensions       `yaml:",inline"`
 }
 
@@ -877,10 +879,8 @@ func (a *AnyTLSOption) Build() any {
 		IdleSessionTimeout:          badoption.Duration(time.Duration(a.IdleSessionTimeout) * time.Second),
 		MinIdleSession:              a.MinIdleSession,
 		DisableReuse:                a.DisableReuse,
+		ClientMetadata:              a.ClientMetadata,
 		Network:                     clashNetworks(a.UDP),
-	}
-	if a.ClientMetadata != "" {
-		options.ClientMetadata = &a.ClientMetadata
 	}
 	return options
 }
@@ -1295,7 +1295,7 @@ func clashShadowTLSChain(tag string, dialer *option.DialerOptions, server option
 			OutboundTLSOptionsContainer: option.OutboundTLSOptionsContainer{TLS: &shadowTLS},
 		},
 	}
-	*dialer = option.DialerOptions{Detour: helperTag}
+	*dialer = option.DialerOptions{Detour: option.OutboundReference{Tag: helperTag}}
 	tls.TLS = nil
 	return []option.Outbound{helper}
 }
@@ -1310,7 +1310,7 @@ type DialerOptions struct {
 
 func (b *DialerOptions) Build() option.DialerOptions {
 	return option.DialerOptions{
-		Detour: b.DialerProxy,
+		Detour: option.OutboundReference{Tag: b.DialerProxy},
 		AbstractDialerOptions: option.AbstractDialerOptions{
 			BindInterface: b.Interface,
 			TCPFastOpen:   b.TFO,
